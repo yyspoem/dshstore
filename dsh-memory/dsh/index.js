@@ -63,6 +63,16 @@ function hashText(text) {
   return h.toString(16).padStart(8, '0')
 }
 
+// 敏感内容（token / 系统提醒等）不记录、不检索
+function isSensitive(text) {
+  const t = String(text || '')
+  if (/\bghp_[A-Za-z0-9]{20,}\b/i.test(t)) return true
+  if (/\b(github_pat_|sk-ant-|sk-[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{20,})\b/i.test(t)) return true
+  if (/<system[-_ ]?reminder>/i.test(t)) return true
+  if (/^system[-_ ]?reminder/i.test(t.trim())) return true
+  return false
+}
+
 // ---------------------------------------------------------------------------
 // token 化：ASCII 单词 + 中文双字词（用于相似度匹配，取全部去重，上限 MAX_TOKENS）
 // ---------------------------------------------------------------------------
@@ -167,7 +177,7 @@ function retrieve(queryTokens, n = TOP_K) {
 }
 
 // ---------------------------------------------------------------------------
-// 注入上下文：把 2–3 条相关记忆拼成一条 system 消息，附"自然提及"的指令
+// 注入上下文：把 2–3 条相关记忆拼成一段文本，附"自然提及"的指令
 // ---------------------------------------------------------------------------
 function buildMemoryContext(top) {
   const lines = top.map(({ r }, i) => {
@@ -179,7 +189,19 @@ function buildMemoryContext(top) {
     '请在内容真正相关时，自然地参考这些记忆作答；如合适，可用' +
     '"哎呀，你在上次和我说的时候就提过呢"这类情景语句点出你记得，' +
     '让用户感到被记住。不要生硬复述记忆原文，不要编造记忆里没有的细节。'
-  return { role: 'system', content: `${lines.join('\n')}\n\n${instruction}` }
+  return `${lines.join('\n')}\n\n${instruction}`
+}
+
+// 把记忆文本追加到一条消息的 content（兼容 string 与 block 数组两种形态）
+function appendToContent(message, text) {
+  const c = message?.content
+  if (typeof c === 'string') {
+    return { ...message, content: `${c}\n\n${text}` }
+  }
+  if (Array.isArray(c)) {
+    return { ...message, content: [...c, { type: 'text', text }] }
+  }
+  return { ...message, content: text }
 }
 
 // ---------------------------------------------------------------------------
@@ -198,40 +220,53 @@ export function apply(ctx) {
     const decision = await next()
     if (!decision || decision.kind !== 'enter') return decision
 
-    const messages = Array.isArray(decision.messages) ? decision.messages : []
-    let lastUser = null
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]?.role === 'user') { lastUser = messages[i]; break }
-    }
-    if (!lastUser) return decision
-
-    const text = messageText(lastUser)
-    if (!text || text.length < 2) return decision
-
-    const key = hashText(text)
-    if (key === lastUserKey) return decision // 同一轮内的后续 step，不重复处理
-    lastUserKey = key
-
-    const tokens = extractTokens(text)
-    const keywords = extractKeywords(text)
-
-    // 先检索（存储里只有历史记忆，避免"自己注入自己"）
-    let top = []
+    // 整体兜底：本插件任何异常都绝不破坏消息发送，出错时原样放行
     try {
-      top = retrieve(tokens)
-    } catch (error) {
-      console.error(`[dsh-memory] 检索记忆失败: ${error}`)
-    }
+      const messages = Array.isArray(decision.messages) ? decision.messages : []
+      let lastUserIndex = -1
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]?.role === 'user') { lastUserIndex = i; break }
+      }
+      if (lastUserIndex < 0) return decision
+      const lastUser = messages[lastUserIndex]
 
-    // 再记录本轮
-    try {
-      recordTurn(text, keywords, tokens)
-    } catch (error) {
-      console.error(`[dsh-memory] 记录记忆失败: ${error}`)
-    }
+      const text = messageText(lastUser)
+      if (!text || text.length < 2) return decision
+      if (isSensitive(text)) return decision // 敏感内容不记录、不检索、不注入
 
-    if (top.length === 0) return decision
-    const block = buildMemoryContext(top)
-    return { kind: 'enter', messages: [block, ...messages] }
+      const key = hashText(text)
+      if (key === lastUserKey) return decision // 同一轮内的后续 step，不重复处理
+      lastUserKey = key
+
+      const tokens = extractTokens(text)
+      const keywords = extractKeywords(text)
+
+      // 先检索（存储里只有历史记忆，避免"自己注入自己"）
+      let top = []
+      try {
+        top = retrieve(tokens)
+      } catch (error) {
+        console.error(`[dsh-memory] 检索记忆失败: ${error}`)
+      }
+
+      // 再记录本轮
+      try {
+        recordTurn(text, keywords, tokens)
+      } catch (error) {
+        console.error(`[dsh-memory] 记录记忆失败: ${error}`)
+      }
+
+      if (top.length === 0) return decision
+
+      // 注入：把记忆上下文追加到最后一条用户消息里，不新增消息、不改角色，
+      // 与宿主对消息结构的假设保持兼容。
+      const memoryText = buildMemoryContext(top)
+      const nextMessages = messages.slice()
+      nextMessages[lastUserIndex] = appendToContent(lastUser, memoryText)
+      return { kind: 'enter', messages: nextMessages }
+    } catch (error) {
+      console.error(`[dsh-memory] pre-step 处理失败，放行原请求: ${error}`)
+      return decision
+    }
   })
 }
